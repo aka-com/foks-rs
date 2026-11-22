@@ -35,7 +35,7 @@ impl HardStateStore {
             "SELECT EXISTS(SELECT 1 FROM adhoc_team_operations WHERE state!=3)",
             "SELECT EXISTS(SELECT 1 FROM team_mutation_operations WHERE state NOT IN (5,6,7))",
             "SELECT EXISTS(SELECT 1 FROM mutation_operations WHERE state NOT IN (5,6))",
-            "SELECT EXISTS(SELECT 1 FROM federation_saga_operations WHERE state!=3)",
+            "SELECT EXISTS(SELECT 1 FROM federation_saga_operations WHERE state NOT IN (5,6))",
             "SELECT EXISTS(SELECT 1 FROM chat_operations WHERE state IN (0,1))",
             "SELECT EXISTS(SELECT 1 FROM sso_flows WHERE state IN (0,1,2,3,7))",
             "SELECT EXISTS(SELECT 1 FROM kv_adapter_submissions WHERE state=0)",

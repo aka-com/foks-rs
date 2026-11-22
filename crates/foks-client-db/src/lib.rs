@@ -3820,6 +3820,42 @@ mod tests {
     }
 
     #[test]
+    fn merkle_collection_defers_only_while_a_federation_saga_is_unfinished() {
+        let (_dir, mut store) = gc_fixture();
+        let mut host = snapshot();
+        host.lookup_name = "federation.example".into();
+        host.canonical_name = "federation.example".into();
+        host.host_id = [vec![foks_proto::ENTITY_HOST], vec![1; 32]].concat();
+        store.accept_host_parts(host.parts()).unwrap();
+        let saga = FederationSagaOperation {
+            operation_id: [41; 16],
+            local_host_id: host.host_id,
+            remote_host_id: [vec![foks_proto::ENTITY_HOST], vec![2; 32]].concat(),
+            actor_id: [vec![foks_proto::ENTITY_USER], vec![3; 32]].concat(),
+            local_team_id: [vec![foks_proto::ENTITY_NAMED_TEAM], vec![4; 32]].concat(),
+            remote_party_id: [vec![foks_proto::ENTITY_AD_HOC_TEAM], vec![5; 32]].concat(),
+            permission_hash: [6; 32],
+            destination_role_type: 1,
+            destination_visibility: 0,
+            removal_key_commitment: [7; 32],
+            state: FederationSagaState::PermissionGranted,
+            expected_local_seqno: None,
+            local_mutation_id: None,
+            created_at: 100,
+            updated_at: 100,
+        };
+        store.record_federation_saga(&saga).unwrap();
+        let before = store.metadata().unwrap();
+        assert_eq!(store.compact_merkle_roots(&[]).unwrap(), 0);
+        assert_eq!(before, store.metadata().unwrap());
+        // A terminal saga stays recorded forever; it must not defer collection.
+        store
+            .advance_federation_saga(&saga.operation_id, FederationSagaState::Rejected, 101)
+            .unwrap();
+        assert!(store.compact_merkle_roots(&[]).unwrap() > 0);
+    }
+
+    #[test]
     fn merkle_collection_delete_failure_rolls_back_roots_and_revision() {
         let (_dir, mut store) = gc_fixture();
         store.connection.execute_batch("CREATE TRIGGER fail_gc BEFORE DELETE ON merkle_roots WHEN OLD.epoch=3 BEGIN SELECT RAISE(ABORT, 'interrupted collection'); END;").unwrap();
