@@ -4,7 +4,7 @@
 use crate::contract::{ACTIVE_CALLS, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, QUEUED_CALLS};
 use futures_util::{SinkExt as _, StreamExt as _};
 use rmcp::{
-    model::{JsonRpcMessage, RequestId},
+    model::{ClientNotification, JsonRpcMessage, RequestId},
     service::{RxJsonRpcMessage, TxJsonRpcMessage},
     transport::{async_rw::JsonRpcMessageCodec, Transport},
     RoleServer,
@@ -152,6 +152,21 @@ where
                         self.stopped = true;
                         self.lifetime.cancel();
                         return None;
+                    }
+                }
+            }
+        }
+        if let Some(JsonRpcMessage::Notification(notification)) = &self.received {
+            // The SDK drops the response of a request the peer cancels, so
+            // `send` never clears its ID. Clear it here, or each cancellation
+            // permanently consumes one slot of the request budget. A response
+            // already being published keeps its entry until `send` finishes.
+            if let ClientNotification::CancelledNotification(cancelled) = &notification.notification
+            {
+                if let Some(id) = &cancelled.params.request_id {
+                    let mut pending = self.pending.lock().await;
+                    if matches!(pending.get(id), Some(PendingRequest::Running)) {
+                        pending.remove(id);
                     }
                 }
             }
@@ -309,6 +324,61 @@ mod tests {
         input.write_all(request).await.unwrap();
         assert!(transport.receive().await.is_some());
         assert!(transport.receive().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_requests_release_their_budget_slots() {
+        let (mut input, reader) = tokio::io::duplex(8192);
+        let mut transport = BoundedTransport::new(reader, tokio::io::sink());
+        let budget = ACTIVE_CALLS + QUEUED_CALLS;
+        for id in 0..budget {
+            input
+                .write_all(
+                    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+            assert!(transport.receive().await.is_some());
+            input
+                .write_all(
+                    format!("{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{id}}}}}\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+            assert!(transport.receive().await.is_some());
+        }
+        assert!(transport.pending.lock().await.is_empty());
+        // Neither a fresh ID nor a reused cancelled ID stops the transport.
+        for id in [budget, 0] {
+            input
+                .write_all(
+                    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+            assert!(transport.receive().await.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_keeps_a_response_that_is_being_published() {
+        let (mut input, reader) = tokio::io::duplex(1024);
+        let mut transport = BoundedTransport::new(reader, tokio::io::sink());
+        let completion = Arc::new(Semaphore::new(0));
+        transport
+            .pending
+            .lock()
+            .await
+            .insert(RequestId::Number(3), PendingRequest::Publishing(completion));
+        input
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":3}}\n")
+            .await
+            .unwrap();
+        assert!(transport.receive().await.is_some());
+        assert!(matches!(
+            transport.pending.lock().await.get(&RequestId::Number(3)),
+            Some(PendingRequest::Publishing(_))
+        ));
     }
 
     #[tokio::test]
