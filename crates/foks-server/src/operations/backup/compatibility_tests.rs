@@ -528,6 +528,47 @@ fn retention_accepts_supported_prior_schemas_and_preserves_retained_artifacts() 
 }
 
 #[test]
+fn an_interrupted_eviction_does_not_stop_later_retention() {
+    let fixture = Fixture::new();
+    let root = tempfile::tempdir().unwrap();
+    let paths = (1..=3)
+        .map(|index| {
+            let path = root
+                .path()
+                .join(format!("backup-{index:020}-00000000000000000001"));
+            fixture.backup(&path);
+            path
+        })
+        .collect::<Vec<_>>();
+    // The process stops after deleting part of the oldest backup.
+    let interrupted = super::enforce_retention_with(root.path(), 2, &Config::default(), |path| {
+        std::fs::remove_file(path.join("foks-server.sqlite"))?;
+        Err(std::io::Error::other("interrupted"))
+    });
+    assert!(interrupted.is_err());
+    assert!(!paths[0].exists());
+    let retained = [snapshot(&paths[1]), snapshot(&paths[2])];
+    // The partial directory is not a completed backup, so the next pass
+    // validates and keeps the others instead of failing on it.
+    super::enforce_retention(root.path(), 2, &Config::default()).unwrap();
+    // A restart removes the partial directory.
+    super::cleanup_staging(root.path()).unwrap();
+    let mut names = std::fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "backup-00000000000000000002-00000000000000000001",
+            "backup-00000000000000000003-00000000000000000001",
+        ]
+    );
+    assert_eq!([snapshot(&paths[1]), snapshot(&paths[2])], retained);
+}
+
+#[test]
 fn restore_rotates_private_read_identity_and_reopen_preserves_it() {
     let fixture = Fixture::new();
     let temporary = tempfile::tempdir().unwrap();

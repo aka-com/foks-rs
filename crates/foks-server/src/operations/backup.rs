@@ -198,6 +198,19 @@ fn enforce_retention(
     retain: usize,
     database_config: &foks_server_db::Config,
 ) -> Result<()> {
+    enforce_retention_with(root, retain, database_config, |path| {
+        std::fs::remove_dir_all(path)
+    })
+}
+
+/// [`enforce_retention`] with the directory removal supplied, so tests can
+/// interrupt an eviction partway.
+fn enforce_retention_with(
+    root: &Path,
+    retain: usize,
+    database_config: &foks_server_db::Config,
+    remove_dir_all: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<()> {
     let mut backups = Vec::new();
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
@@ -225,8 +238,19 @@ fn enforce_retention(
     }
     backups.sort_by(|left, right| left.0.cmp(&right.0));
     let remove = backups.len().saturating_sub(retain);
-    for (_, path) in backups.into_iter().take(remove) {
-        std::fs::remove_dir_all(path)?;
+    for (name, path) in backups.into_iter().take(remove) {
+        // Give the backup its staging name before deleting its contents. An
+        // interrupted deletion then leaves a staging directory, which
+        // cleanup_staging removes, instead of a partial completed backup that
+        // fails validation and stops every later retention pass.
+        let evicting = root.join(format!(".{name}.tmp"));
+        if std::fs::symlink_metadata(&evicting).is_ok_and(|metadata| metadata.file_type().is_dir())
+        {
+            remove_dir_all(&evicting)?;
+        }
+        std::fs::rename(&path, &evicting)?;
+        std::fs::File::open(root)?.sync_all()?;
+        remove_dir_all(&evicting)?;
     }
     std::fs::File::open(root)?.sync_all()?;
     Ok(())
