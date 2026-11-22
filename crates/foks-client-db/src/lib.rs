@@ -851,13 +851,7 @@ fn initialize_or_verify(connection: &mut Connection) -> Result<()> {
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         transaction.commit()?;
         return Ok(());
-    }
-    if application_id != APPLICATION_ID {
-        return Err(Error::WrongApplicationId {
-            found: application_id,
-            expected: APPLICATION_ID,
-        });
-    }
+    };
     // No migration step compares the migrated sqlite_schema with a fresh
     // database before setting user_version; inspect_existing does, and
     // migration_tests compares every supported predecessor. A check here
