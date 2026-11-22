@@ -471,6 +471,56 @@ test('operation failure and restoration failure remain independently visible', (
   assert.equal(controller.snapshot().state, 'checking');
 });
 
+test('command and probe errors do not replace a maintenance stop state', () => {
+  const quarantine = {
+    code: 'version-mismatch',
+    message: 'agent protocol changed',
+    retryable: false,
+    ambiguous: false,
+    fatal: true,
+  };
+  const controller = new AgentLifecycleController(mockBridge(FIXTURE), {
+    state: 'ready',
+  });
+  controller.applyMaintenance({
+    state: 'complete',
+    generation: 4,
+    revision: 1,
+    kind: 'restart',
+    operation: { status: 'failed', error: quarantine },
+    disposition: {
+      status: 'restoration-failed',
+      root: '/tmp/current',
+      error: quarantine,
+    },
+  });
+  const stopped = controller.snapshot();
+  assert.equal(stopped.state, 'restoration-failed');
+  assert.equal(controller.fail(quarantine), false);
+  assert.equal(controller.requireBootstrap('initialize-state'), false);
+  assert.equal(controller.disconnect('lost'), false);
+  assert.equal(controller.snapshot(), stopped);
+  controller.applyMaintenance({
+    state: 'active',
+    generation: 5,
+    revision: 1,
+    kind: 'restart',
+    phase: 'running',
+  });
+  assert.equal(controller.fail(quarantine), false);
+  assert.equal(controller.snapshot().state, 'maintenance');
+  controller.applyMaintenance({
+    state: 'complete',
+    generation: 5,
+    revision: 2,
+    kind: 'restart',
+    operation: { status: 'completed' },
+    disposition: { status: 'continue-current-root' },
+  });
+  assert.equal(controller.fail(quarantine), true);
+  assert.equal(controller.snapshot().state, 'failure');
+});
+
 test('cancelled maintenance reconciles status instead of manufacturing ready', async () => {
   let statusCalls = 0;
   const bridge = {

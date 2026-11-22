@@ -146,28 +146,38 @@ export class AgentLifecycleController {
     return () => this.#listeners.delete(listener);
   }
 
-  disconnect(message?: string): boolean {
-    if (
-      this.#state.state === 'disconnected' ||
+  // Maintenance owns these states: only a later maintenance snapshot, or an
+  // explicit establish or reconnect, leaves them. A command or probe error that
+  // arrives meanwhile must not replace the stop card with a generic state.
+  #maintenanceOwned(): boolean {
+    return (
       this.#state.state === 'maintenance' ||
       this.#state.state === 'restart-required' ||
       this.#state.state === 'recovery-required' ||
       this.#state.state === 'restoration-failed'
-    )
+    );
+  }
+
+  disconnect(message?: string): boolean {
+    if (this.#state.state === 'disconnected' || this.#maintenanceOwned())
       return false;
     this.#generation++;
     this.#publish({ state: 'disconnected', error: message });
     return true;
   }
 
-  requireBootstrap(step: string): void {
+  requireBootstrap(step: string): boolean {
+    if (this.#maintenanceOwned()) return false;
     this.#generation++;
     this.#publish({ state: 'bootstrap', step });
+    return true;
   }
 
-  fail(error: unknown): void {
+  fail(error: unknown): boolean {
+    if (this.#maintenanceOwned()) return false;
     this.#generation++;
     this.#publish({ state: 'failure', error });
+    return true;
   }
 
   applyMaintenance(snapshot: MaintenanceSnapshot): boolean {
