@@ -1680,6 +1680,11 @@ async fn handle_streaming_upload(
     let worker_cancellation = cancellation.clone();
     let worker_header = header.clone();
     let worker = tokio::task::spawn_blocking(move || {
+        // An upload is a write that bypasses dispatch_result, so it applies the
+        // same invalidation itself: before, because an upload that times out
+        // may still commit, and after, to drop reads retained while it ran.
+        read_cache::invalidate_all();
+        invalidate_cached_catalogs();
         #[cfg(test)]
         if held_dispatch(&state_dir) {
             while !worker_cancellation.is_cancelled() {
@@ -1737,6 +1742,8 @@ async fn handle_streaming_upload(
                 }
             })
         })();
+        read_cache::invalidate_all();
+        invalidate_cached_catalogs();
         let mut response = match result {
             Ok(value) => Response::success(request_id, value),
             Err(error) => dispatch_error_response(request_id, error.as_ref()),
@@ -3134,6 +3141,11 @@ struct CachedCatalog {
 struct CatalogCache {
     entries: VecDeque<CachedCatalog>,
     encoded_bytes: usize,
+    /// Advanced by every invalidation. A listing records it before it reads
+    /// from the server and is retained only if no invalidation happened
+    /// since, so a listing that overlapped a write cannot be cached after
+    /// that write's invalidation.
+    generation: u64,
 }
 
 impl CatalogCache {
@@ -3217,8 +3229,20 @@ fn invalidate_cached_catalogs() {
 
 fn invalidate_catalog_cache(cache: &Mutex<CatalogCache>) {
     if let Ok(mut cache) = cache.lock() {
+        cache.generation = cache.generation.wrapping_add(1);
         cache.remove(|_| true);
     }
+}
+
+/// The generation a listing records before it reads from the server; see
+/// [`CatalogCache::generation`].
+fn catalog_generation() -> u64 {
+    catalog_generation_in(catalog_cache())
+}
+
+fn catalog_generation_in(cache: &Mutex<CatalogCache>) -> u64 {
+    // A poisoned cache refuses every insert in cache_catalog anyway.
+    cache.lock().map_or(u64::MAX, |cache| cache.generation)
 }
 
 /// Whether a request may be answered from a retained report. `fresh` is
@@ -3271,24 +3295,28 @@ fn cache_catalog(
     report: &foks_client_app::KvCatalogReport,
     digest: [u8; 32],
     encoded_bytes: usize,
+    listed_at: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if encoded_bytes > MAXIMUM_SINGLE_CATALOG_BYTES {
         return Ok(());
     }
     let now = Instant::now();
-    cache
+    let mut cache = cache
         .lock()
-        .map_err(|_| AgentRequestError("catalog cache is unavailable"))?
-        .put_at(
-            CachedCatalog {
-                store,
-                digest,
-                report: report.clone(),
-                encoded_bytes,
-                stored_at: now,
-            },
-            now,
-        );
+        .map_err(|_| AgentRequestError("catalog cache is unavailable"))?;
+    if cache.generation != listed_at {
+        return Ok(());
+    }
+    cache.put_at(
+        CachedCatalog {
+            store,
+            digest,
+            report: report.clone(),
+            encoded_bytes,
+            stored_at: now,
+        },
+        now,
+    );
     Ok(())
 }
 
@@ -3297,8 +3325,9 @@ fn paginate_fresh_catalog(
     store: CatalogStoreBinding,
     cursor: Option<&str>,
     limit: u32,
+    listed_at: u64,
 ) -> Result<KvPage, Box<dyn std::error::Error>> {
-    paginate_fresh_catalog_in(catalog_cache(), report, store, cursor, limit)
+    paginate_fresh_catalog_in(catalog_cache(), report, store, cursor, limit, listed_at)
 }
 
 fn paginate_fresh_catalog_in(
@@ -3307,6 +3336,7 @@ fn paginate_fresh_catalog_in(
     store: CatalogStoreBinding,
     cursor: Option<&str>,
     limit: u32,
+    listed_at: u64,
 ) -> Result<KvPage, Box<dyn std::error::Error>> {
     // Once per fresh report, for both the cache key and the cursors of every
     // page served from it.
@@ -3315,7 +3345,7 @@ fn paginate_fresh_catalog_in(
     // A single-page store is retained too: the desktop re-reads every store
     // on its catalog pass, and the pass after this one is inside the
     // lifetime.
-    cache_catalog(cache, store, &report, digest, encoded_bytes)?;
+    cache_catalog(cache, store, &report, digest, encoded_bytes, listed_at)?;
     Ok(page)
 }
 
@@ -5452,6 +5482,7 @@ fn dispatch_result_inner(
                     return Ok(serde_json::to_value(page)?);
                 }
             }
+            let listed_at = catalog_generation();
             let session =
                 read_cache::open_profile_session(&registry, &store.profile, timeout, cancellation)?;
             with_vault(state_dir, &session, |session, vault| {
@@ -5461,6 +5492,7 @@ fn dispatch_result_inner(
                     binding,
                     cursor.as_deref(),
                     limit,
+                    listed_at,
                 )?)?)
             })
         }
@@ -5480,6 +5512,7 @@ fn dispatch_result_inner(
                     return Ok(serde_json::to_value(page)?);
                 }
             }
+            let listed_at = catalog_generation();
             let session =
                 read_cache::open_profile_session(&registry, &store.profile, timeout, cancellation)?;
             with_vault(state_dir, &session, |session, vault| {
@@ -5494,6 +5527,7 @@ fn dispatch_result_inner(
                     binding,
                     cursor.as_deref(),
                     limit,
+                    listed_at,
                 )?)?)
             })
         }
@@ -10082,8 +10116,15 @@ mod tests {
         let cache = Mutex::new(CatalogCache::default());
         let store = catalog_store("personal");
         let report = catalog_report(7, 3);
-        let first =
-            paginate_fresh_catalog_in(&cache, report.clone(), store.clone(), None, 2).unwrap();
+        let first = paginate_fresh_catalog_in(
+            &cache,
+            report.clone(),
+            store.clone(),
+            None,
+            2,
+            catalog_generation_in(&cache),
+        )
+        .unwrap();
         let cursor = first.next_cursor.clone().unwrap();
         assert!(paginate_cached_catalog_in(&cache, &store, Some(&cursor), 2)
             .unwrap()
@@ -10092,7 +10133,15 @@ mod tests {
         // holds names the previous snapshot, which is no longer retained, so
         // it is not answered from the new one.
         let rewritten = catalog_report(8, 3);
-        paginate_fresh_catalog_in(&cache, rewritten, store.clone(), None, 2).unwrap();
+        paginate_fresh_catalog_in(
+            &cache,
+            rewritten,
+            store.clone(),
+            None,
+            2,
+            catalog_generation_in(&cache),
+        )
+        .unwrap();
         assert!(paginate_cached_catalog_in(&cache, &store, Some(&cursor), 2)
             .unwrap()
             .is_none());
@@ -10156,7 +10205,15 @@ mod tests {
         let store = catalog_store("personal");
         let report = catalog_report(7, 5);
         let before = CATALOG_IDENTITY_COMPUTATIONS.get();
-        let mut page = paginate_fresh_catalog_in(&cache, report, store.clone(), None, 2).unwrap();
+        let mut page = paginate_fresh_catalog_in(
+            &cache,
+            report,
+            store.clone(),
+            None,
+            2,
+            catalog_generation_in(&cache),
+        )
+        .unwrap();
         let mut pages = 1;
         while let Some(cursor) = page.next_cursor.clone() {
             page = paginate_cached_catalog_in(&cache, &store, Some(&cursor), 2)
@@ -10183,7 +10240,15 @@ mod tests {
                 .map(|entry| entry.shape)
                 .collect::<Vec<_>>()
         };
-        let first = paginate_fresh_catalog_in(&cache, report, store.clone(), None, 2).unwrap();
+        let first = paginate_fresh_catalog_in(
+            &cache,
+            report,
+            store.clone(),
+            None,
+            2,
+            catalog_generation_in(&cache),
+        )
+        .unwrap();
         assert_eq!(
             shapes(&first),
             [Some(KvEntryShape::Login), Some(KvEntryShape::Other)]
@@ -10201,7 +10266,15 @@ mod tests {
     fn a_write_through_this_agent_drops_every_retained_catalog() {
         let cache = Mutex::new(CatalogCache::default());
         let store = catalog_store("personal");
-        paginate_fresh_catalog_in(&cache, catalog_report(7, 3), store.clone(), None, 2).unwrap();
+        paginate_fresh_catalog_in(
+            &cache,
+            catalog_report(7, 3),
+            store.clone(),
+            None,
+            2,
+            catalog_generation_in(&cache),
+        )
+        .unwrap();
         assert!(paginate_cached_catalog_in(&cache, &store, None, 2)
             .unwrap()
             .is_some());
@@ -10212,6 +10285,42 @@ mod tests {
         assert!(paginate_cached_catalog_in(&cache, &store, None, 2)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn a_listing_that_overlaps_an_invalidation_is_not_retained() {
+        let cache = Mutex::new(CatalogCache::default());
+        let store = catalog_store("personal");
+        // Another profile's write to the same team commits and invalidates
+        // while this listing is reading the pre-write catalog.
+        let listed_at = catalog_generation_in(&cache);
+        invalidate_catalog_cache(&cache);
+        let page = paginate_fresh_catalog_in(
+            &cache,
+            catalog_report(7, 3),
+            store.clone(),
+            None,
+            2,
+            listed_at,
+        )
+        .unwrap();
+        assert_eq!(page.entries.len(), 2);
+        assert!(paginate_cached_catalog_in(&cache, &store, None, 2)
+            .unwrap()
+            .is_none());
+        // A listing that started after the invalidation is retained.
+        paginate_fresh_catalog_in(
+            &cache,
+            catalog_report(8, 3),
+            store.clone(),
+            None,
+            2,
+            catalog_generation_in(&cache),
+        )
+        .unwrap();
+        assert!(paginate_cached_catalog_in(&cache, &store, None, 2)
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -10267,7 +10376,15 @@ mod tests {
         .unwrap();
         assert_eq!(second.entries[0].path, "/2");
         assert!(second.next_cursor.is_none());
-        cache_catalog(&cache, store.clone(), &report, digest, encoded_bytes).unwrap();
+        cache_catalog(
+            &cache,
+            store.clone(),
+            &report,
+            digest,
+            encoded_bytes,
+            catalog_generation_in(&cache),
+        )
+        .unwrap();
         let cached = paginate_cached_catalog_in(&cache, &store, first.next_cursor.as_deref(), 2)
             .unwrap()
             .unwrap();
@@ -11057,6 +11174,22 @@ mod deadline_rejection_tests {
             .await,
             ErrorCode::InvalidRequest
         );
+    }
+
+    /// Verifies that a streaming upload drops retained catalogs, as writes
+    /// dispatched through `dispatch_result` do, so a listing after the upload
+    /// is not served from a snapshot that predates it.
+    #[tokio::test]
+    async fn streaming_upload_drops_retained_catalogs() {
+        let before = catalog_generation();
+        let header = upload_header(None);
+        hooked_operation_answer(
+            &REJECTED_UPLOADS,
+            Operation::PutKvStream { header },
+            upload_chunks(),
+        )
+        .await;
+        assert_ne!(catalog_generation(), before);
     }
 
     /// Verifies that when the upload worker does not consume chunks and the
