@@ -149,6 +149,10 @@ export function useAppBootstrap(
     let deviceReadinessError: unknown;
     let catalogFailed = false;
     setBootProgress(null);
+    // Each boot decides afresh whether to open first run. A value left from an
+    // earlier epoch would send the remounted shell into first run after an
+    // account was created and the app was locked and unlocked or retried.
+    setFirstRunStart(null);
     const restartFromMaintenanceSnapshot = (): void => {
       bootInvalidated = true;
       if (restartScheduled) return;
