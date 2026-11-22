@@ -1397,3 +1397,90 @@ fn invitation_inbox_ties_are_bounded_and_do_not_skip_filtered_prefixes() {
     ));
     assert_eq!(read(1000, 0, 0).len(), before);
 }
+
+#[test]
+fn decided_remote_join_requests_do_not_exhaust_the_host_wide_cap() {
+    let home = Fixture::start("join-cap-home");
+    let destination = Fixture::start("join-cap-destination");
+    let joiner = home
+        .client
+        .create_account(home.host(), &TestAccountSpec::new("joincapjoiner", 23))
+        .unwrap();
+    let owner = destination
+        .client
+        .create_account(
+            destination.host(),
+            &TestAccountSpec::new("joincapowner", 24),
+        )
+        .unwrap();
+    let admin = FederationCredential::Software(&owner.credential);
+    let secrets = NamedTeamSecrets {
+        member_min: SecretSeed::new([71; 32]),
+        member: SecretSeed::new([72; 32]),
+        admin: SecretSeed::new([73; 32]),
+        owner: SecretSeed::new([74; 32]),
+        removal_key: SecretSeed::new([75; 32]),
+        team_name_commitment_key: [76; 16],
+    };
+    let team = destination
+        .client
+        .foks()
+        .create_single_owner_named_team(destination.host(), &owner.credential, "joincap", &secrets)
+        .unwrap()
+        .team;
+    let cert = destination
+        .client
+        .foks()
+        .prepare_team_invitation(destination.host(), admin, &team)
+        .unwrap();
+    destination
+        .client
+        .foks()
+        .upload_team_invitation(destination.host(), admin, &cert)
+        .unwrap();
+    let prepared = home
+        .client
+        .foks()
+        .prepare_remote_user_invitation(
+            home.host(),
+            destination.host(),
+            FederationCredential::Software(&joiner.credential),
+            &cert.invite,
+        )
+        .unwrap();
+    let first = home
+        .client
+        .foks()
+        .submit_remote_invitation(destination.host(), &prepared)
+        .unwrap();
+    destination
+        .client
+        .foks()
+        .reject_team_invitation(destination.host(), admin, &team, &first)
+        .unwrap();
+    // Bring the table to the host-wide cap of 65536 rows, all decided.
+    let database = rusqlite::Connection::open(destination.environment.database_path()).unwrap();
+    database
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<65535)
+             INSERT INTO team_remote_join_requests
+                 (receipt,team_id,certificate_hash,exact_request,state,created_ms,decision_ms)
+             SELECT unhex(printf('38%032X',i)),team_id,certificate_hash,exact_request,2,created_ms,created_ms
+             FROM team_remote_join_requests, n WHERE receipt=?1",
+            [first.expose().as_slice()],
+        )
+        .unwrap();
+    let rows: i64 = database
+        .query_row("SELECT count(*) FROM team_remote_join_requests", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 65536);
+    drop(database);
+    let next = home
+        .client
+        .foks()
+        .submit_remote_invitation(destination.host(), &prepared)
+        .expect("decided requests must not count toward the host-wide cap");
+    assert_ne!(next, first);
+}

@@ -309,9 +309,14 @@ pub(crate) fn commit_local_invitation_acceptance(
         [a.joiner.as_bytes()],
         |r| r.budgeted_get(0),
     )?;
-    let total: i64 = c.query_row("SELECT count(*) FROM team_local_join_requests", [], |r| {
-        r.budgeted_get(0)
-    })?;
+    // Host-wide caps bound outstanding requests. Decided rows are kept so a
+    // repeated decision stays idempotent, so counting them would make the cap
+    // a lifetime limit that, once reached, refuses every join on the host.
+    let total: i64 = c.query_row(
+        "SELECT count(*) FROM team_local_join_requests WHERE state=0",
+        [],
+        |r| r.budgeted_get(0),
+    )?;
     if team_count >= 1000 || joiner_count >= 100 || total >= 1_000_000 {
         return Err(Error::QuotaExceeded);
     }
@@ -516,10 +521,12 @@ impl Database {
             return Err(Error::AuthorizationChanged);
         }
         let pending:i64=tx.query_row("SELECT (SELECT count(*) FROM team_remote_join_requests WHERE team_id=?1 AND state=0)+(SELECT count(*) FROM team_local_join_requests WHERE team_id=?1 AND state=0)",[&a.team],|r|r.budgeted_get(0))?;
-        let total: i64 =
-            tx.query_row("SELECT count(*) FROM team_remote_join_requests", [], |r| {
-                r.budgeted_get(0)
-            })?;
+        // Pending rows only; see the local cap in commit_local_invitation_acceptance.
+        let total: i64 = tx.query_row(
+            "SELECT count(*) FROM team_remote_join_requests WHERE state=0",
+            [],
+            |r| r.budgeted_get(0),
+        )?;
         if pending >= 1000 || total >= 65536 {
             return Err(Error::QuotaExceeded);
         }
