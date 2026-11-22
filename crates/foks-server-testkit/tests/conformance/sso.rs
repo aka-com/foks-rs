@@ -638,6 +638,63 @@ fn refresh_claims_fence_races_revocation_policy_changes_and_crashes() {
 }
 
 #[test]
+fn a_request_during_another_requests_refresh_waits_for_it() {
+    use foks_server_db::SsoAccessState;
+    let provider = TestOidcProvider::start();
+    let environment = TestEnvironment::new().unwrap();
+    let config = provider.config(environment.client_path("oidc", "secret").unwrap());
+    let server = environment.start_oidc_server(config).unwrap();
+    let client = TestClient::new(&environment, "account").unwrap();
+    let created = signup(&environment, &client, &provider);
+    let host = client.pinned_host().unwrap();
+    let uid = created.credential.uid.as_bytes().to_vec();
+    let key = foks_crypto::derive_device_public(&created.credential.seed)
+        .unwrap()
+        .id
+        .as_bytes()
+        .to_vec();
+    // Access has expired, and another request holds the refresh claim.
+    environment.advance_clock(301_000_000);
+    let writer = server.writer_handle();
+    let claim = writer
+        .call({
+            let uid = uid.clone();
+            let key = key.clone();
+            move |db| {
+                let active = db.sso_access(&uid)?.unwrap();
+                let mut claim = active.clone();
+                claim.state = SsoAccessState::Refreshing;
+                claim.revision += 1;
+                db.sso_transition_access(&active, &claim, &key, 1, active.expires_at_ms)?;
+                Ok(claim)
+            }
+        })
+        .unwrap();
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| client.foks().ping(&host, &created.credential));
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert!(
+            !waiting.is_finished(),
+            "the request reported the refresh instead of waiting for it"
+        );
+        // The other request's refresh succeeds.
+        writer
+            .call(move |db| {
+                let mut refreshed = claim.clone();
+                refreshed.state = SsoAccessState::Active;
+                refreshed.revision += 1;
+                refreshed.expires_at_ms += 600_000;
+                db.sso_transition_access(&claim, &refreshed, &key, 1, claim.expires_at_ms)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(waiting.join().unwrap().unwrap(), created.credential.uid);
+    });
+    assert_eq!(provider.refreshes(), 0);
+    server.shutdown().unwrap();
+}
+
+#[test]
 fn bot_enrollment_after_lost_reply_stays_bound_across_sso_reauthentication() {
     use foks_client_db::{HardStateStore, MutationState};
     let provider = TestOidcProvider::start();

@@ -39,6 +39,9 @@ pub struct SsoService {
     http_completions: Arc<tokio::sync::Semaphore>,
     polling: Arc<tokio::sync::Semaphore>,
     changed: Arc<tokio::sync::Notify>,
+    // Counts finished access refreshes, so that requests waiting for another
+    // request's refresh of the same account wake when it finishes.
+    refreshes: (Mutex<u64>, std::sync::Condvar),
 }
 impl SsoService {
     #[allow(clippy::too_many_arguments)]
@@ -134,6 +137,7 @@ impl SsoService {
             http_completions: Arc::new(tokio::sync::Semaphore::new(8)),
             starts: Arc::new(tokio::sync::Semaphore::new(8)),
             completions: Arc::new(tokio::sync::Semaphore::new(8)),
+            refreshes: (Mutex::new(0), std::sync::Condvar::new()),
         }))
     }
     pub(crate) fn configured_host(&self) -> &[u8; 33] {

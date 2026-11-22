@@ -93,6 +93,13 @@ impl Database {
         Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM sso_access a JOIN sso_policy p ON p.host=a.host WHERE a.uid=?1 AND p.blocked_reason IS NULL AND a.config_hash=p.config_hash AND a.authorization_epoch=p.authorization_epoch AND a.state=0 AND a.interrupted=0 AND a.expires_at_ms<=?2)",params![uid,sql_integer(now_ms)?],|r|r.budgeted_get(0))?)
     }
 
+    /// Whether another request holds a refresh claim that can still complete:
+    /// the row is `Refreshing`, not interrupted, and the policy would let it
+    /// become active again.
+    pub fn sso_refresh_in_progress(&self, uid: &[u8]) -> Result<bool> {
+        Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM sso_access a JOIN sso_policy p ON p.host=a.host WHERE a.uid=?1 AND p.blocked_reason IS NULL AND a.config_hash=p.config_hash AND a.authorization_epoch=p.authorization_epoch AND a.state=1 AND a.interrupted=0)",params![uid],|r|r.budgeted_get(0))?)
+    }
+
     pub fn sso_policy(&self, host: &[u8; 33]) -> Result<Option<SsoPolicy>> {
         read(&self.connection, host)
     }

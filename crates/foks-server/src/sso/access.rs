@@ -26,28 +26,85 @@ impl SsoService {
         Ok(payload)
     }
     /// One refresh claim per account. Network I/O never owns a writer transaction.
+    ///
+    /// A request that finds another request refreshing the same account waits
+    /// for that refresh, bounded by [`REFRESH_WAIT`] and the request deadline,
+    /// and then checks again. Reporting the refresh as a reauthentication
+    /// requirement instead would make every routine token expiry ask the user
+    /// to sign in again for each concurrent request.
     pub fn ensure_access(&self, uid: &[u8], credential: &[u8]) -> Result<()> {
-        let uid = uid.to_vec();
-        let credential = credential.to_vec();
-        let (decision, refreshable) = self.writer.call_with_current_time(self.clock.clone(), {
-            let uid = uid.clone();
-            let credential = credential.clone();
-            move |db, now| {
-                if db.active_credential_owner(&uid, &credential)?.is_none() {
-                    return Err(Error::Sso("credential was revoked"));
-                }
-                Ok((
-                    db.sso_access_decision(&uid, now / 1000)?,
-                    db.sso_refresh_eligible(&uid, now / 1000)?,
-                ))
+        let waiting_until = Instant::now() + REFRESH_WAIT;
+        loop {
+            let seen = self.refresh_generation()?;
+            let uid = uid.to_vec();
+            let credential = credential.to_vec();
+            let (decision, refreshable, refreshing) =
+                self.writer.call_with_current_time(self.clock.clone(), {
+                    let uid = uid.clone();
+                    let credential = credential.clone();
+                    move |db, now| {
+                        if db.active_credential_owner(&uid, &credential)?.is_none() {
+                            return Err(Error::Sso("credential was revoked"));
+                        }
+                        Ok((
+                            db.sso_access_decision(&uid, now / 1000)?,
+                            db.sso_refresh_eligible(&uid, now / 1000)?,
+                            db.sso_refresh_in_progress(&uid)?,
+                        ))
+                    }
+                })?;
+            if decision.permits_native() {
+                return Ok(());
             }
-        })?;
-        if decision.permits_native() {
-            return Ok(());
+            if refreshable {
+                if self.refresh_access(uid, credential)? == Refresh::Finished {
+                    return Ok(());
+                }
+            } else if !refreshing {
+                return Err(Error::Sso("reauthentication required or provider blocked"));
+            }
+            self.wait_for_refresh(seen, waiting_until)?;
         }
-        if !refreshable {
-            return Err(Error::Sso("reauthentication required or provider blocked"));
+    }
+
+    fn refresh_generation(&self) -> Result<u64> {
+        self.refreshes
+            .0
+            .lock()
+            .map(|generation| *generation)
+            .map_err(|_| Error::Sso("refresh coordination failed"))
+    }
+
+    /// Waits until a refresh finishes after `seen`, or for at most
+    /// [`REFRESH_RECHECK`], so that a refresh by another process is noticed.
+    fn wait_for_refresh(&self, seen: u64, until: Instant) -> Result<()> {
+        let now = Instant::now();
+        if now >= until {
+            return Err(Error::Sso(
+                "reauthentication required or refresh in progress",
+            ));
         }
+        crate::deadline::check()?;
+        let mut timeout = REFRESH_RECHECK.min(until - now);
+        if let Some(deadline) = crate::deadline::current() {
+            let remaining = deadline
+                .remaining()
+                .map_err(|_| crate::deadline::expired())?;
+            timeout = timeout.min(remaining);
+        }
+        let (generation, finished) = &self.refreshes;
+        let generation = generation
+            .lock()
+            .map_err(|_| Error::Sso("refresh coordination failed"))?;
+        drop(
+            finished
+                .wait_timeout_while(generation, timeout, |generation| *generation == seen)
+                .map_err(|_| Error::Sso("refresh coordination failed"))?,
+        );
+        Ok(())
+    }
+
+    fn refresh_access(&self, uid: Vec<u8>, credential: Vec<u8>) -> Result<Refresh> {
         let (row, sequence) = self.writer.call({
             let uid = uid.clone();
             let credential = credential.clone();
@@ -72,15 +129,16 @@ impl SsoService {
         }
         match row.state {
             SsoAccessState::Active => {}
+            // Another request claimed the refresh after this one found the
+            // account eligible.
+            SsoAccessState::Refreshing => return Ok(Refresh::InProgress),
             SsoAccessState::ProviderUnavailable => {
                 return Err(Error::Sso(
                     "provider unavailable; explicit reauthentication required",
                 ))
             }
-            _ => {
-                return Err(Error::Sso(
-                    "reauthentication required or refresh in progress",
-                ))
+            SsoAccessState::ReauthenticationRequired => {
+                return Err(Error::Sso("reauthentication required"))
             }
         }
         if row.expires_at_ms > self.now_ms()? {
@@ -88,7 +146,7 @@ impl SsoService {
                 .writer
                 .call_with_current_time(self.clock.clone(), move |db, now| {
                     db.sso_require_access(&uid, now / 1000)?;
-                    Ok(())
+                    Ok(Refresh::Finished)
                 });
         }
         let _permit = self
@@ -114,6 +172,7 @@ impl SsoService {
             &credential,
             sequence,
         )?;
+        let _finished = RefreshFinished(&self.refreshes);
         // The claim has committed. The provider call and the write that
         // records its outcome run without the request deadline: a skipped
         // write would leave the account in `Refreshing` after the provider
@@ -175,7 +234,7 @@ impl SsoService {
                 &credential,
                 sequence,
             )?;
-            Ok(())
+            Ok(Refresh::Finished)
         })
     }
 
@@ -211,6 +270,32 @@ impl SsoService {
         Ok(next)
     }
 }
+/// How long a request waits for another request's refresh of the same
+/// account. The refresh makes at most a discovery and a token request, each
+/// bounded by the provider deadline.
+const REFRESH_WAIT: Duration = Duration::from_millis(2 * foks_oidc::PROVIDER_DEADLINE_MS);
+/// How often a waiting request rechecks the durable row without a wakeup.
+const REFRESH_RECHECK: Duration = Duration::from_millis(250);
+
+#[derive(Debug, PartialEq, Eq)]
+enum Refresh {
+    Finished,
+    InProgress,
+}
+
+/// Wakes requests waiting for this refresh when it ends, on every path out of
+/// the claimed refresh, including errors.
+struct RefreshFinished<'a>(&'a (Mutex<u64>, std::sync::Condvar));
+impl Drop for RefreshFinished<'_> {
+    fn drop(&mut self) {
+        let (generation, finished) = self.0;
+        if let Ok(mut generation) = generation.lock() {
+            *generation = generation.wrapping_add(1);
+        }
+        finished.notify_all();
+    }
+}
+
 fn aad(row: &SsoAccess) -> Vec<u8> {
     let mut out = b"foks-oidc-access-v2".to_vec();
     out.extend_from_slice(&row.host);
